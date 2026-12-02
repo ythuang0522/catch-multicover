@@ -1,6 +1,11 @@
 # CATCH &nbsp;&middot;&nbsp; [![Build Status](https://github.com/broadinstitute/catch/actions/workflows/build-test.yml/badge.svg?branch=master)](https://github.com/broadinstitute/catch/actions) [![codecov](https://codecov.io/github/broadinstitute/catch/branch/master/graph/badge.svg?token=qo3RUXuTb6)](https://codecov.io/github/broadinstitute/catch) [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/broadinstitute/catch/pulls) [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 #### Compact Aggregation of Targets for Comprehensive Hybridization
 
+> **About this repository.** This is a modified version of [CATCH](https://github.com/broadinstitute/catch) (MIT License) that adds **set multicover** to probe selection.
+> Important targets, such as resistance genes or mutation sites, can require 2, 4 or more distinct probes per base instead of one, so probe depth can be raised where sensitivity matters and fitted to a probe budget.
+> See [Multi-cover: more probes over important targets](#multi-cover-more-probes-over-important-targets) for the new arguments `--dataset-multiplicity`, `--multiplicity-bed` and `--write-multiplicity-report`.
+> Without these arguments, designs are identical to upstream CATCH. Please also cite the original CATCH paper (Metsky et al. 2019, *Nature Biotechnology*).
+
 CATCH is a Python package for designing probe sets to use for nucleic acid capture of diverse sequence.
 
 * **Comprehensive coverage**: CATCH accepts any collection of unaligned sequences &mdash; typically whole genomes of all known genetic diversity of one or more microbial species.
