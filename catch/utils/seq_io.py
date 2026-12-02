@@ -82,22 +82,30 @@ def read_dataset_genomes(dataset):
     return genomes
 
 
-def read_genomes_from_fasta(fn):
+def read_genomes_from_fasta(fn, return_headers=False):
     """Read genomes from a fasta file.
 
     This assumes that the genomes each have one chromosome -- i.e.,
     that genomes are not broken up into separate sequences within
     the fasta.
 
+    Args:
+        fn: path to FASTA file
+        return_headers: when True, also return the FASTA header of
+            each genome
+
     Returns:
-        list of genome.Genome
+        list of genome.Genome; or, if return_headers is True, tuple
+        (list of genome.Genome, list of headers) with the lists parallel
     """
     logger.debug("Reading fasta %s; assuming one sequence per genome", fn)
 
     genomes = []
-    seqs = list(read_fasta(fn).values())
-    for seq in seqs:
+    seq_map = read_fasta(fn)
+    for seq in seq_map.values():
         genomes += [genome.Genome.from_one_seq(seq)]
+    if return_headers:
+        return genomes, list(seq_map.keys())
     return genomes
 
 

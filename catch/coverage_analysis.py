@@ -218,6 +218,12 @@ class Analyzer:
                                       self.cover_range_fn)
 
         self.target_covers = {}
+        # Forward-strand covers of each probe, kept per probe so that the
+        # number of distinct probes covering a base (probe depth) can be
+        # computed: self.target_covers_by_probe[i][j] is a list with one
+        # sorted list of merged intervals per probe that maps to genome j
+        # of grouping i
+        self.target_covers_by_probe = {}
         self.probe_map_counts = Counter()
         for i, j, gnm, rc in self._iter_target_genomes():
             if not rc:
@@ -231,6 +237,7 @@ class Analyzer:
                 self.target_covers[i][j] = {False: None, True: None}
 
             gnm_covers = []
+            gnm_covers_by_probe = defaultdict(list)
             length_so_far = 0
             for sequence in gnm.seqs:
                 if rc:
@@ -263,8 +270,14 @@ class Analyzer:
                         adjusted_cover = (cover_start + length_so_far,
                                           cover_end + length_so_far)
                         gnm_covers += [adjusted_cover]
+                        if not rc:
+                            gnm_covers_by_probe[p].append(adjusted_cover)
                 length_so_far += len(sequence)
             self.target_covers[i][j][rc] = gnm_covers
+            if not rc:
+                self.target_covers_by_probe.setdefault(i, {})[j] = [
+                    interval.merge_overlapping(v)
+                    for v in gnm_covers_by_probe.values()]
 
         probe.close_probe_finding_pool()
 
@@ -549,6 +562,76 @@ class Analyzer:
                     covg = gnm_sliding_coverage[pos]
                     line = '\t'.join([str(x) for x in [header, pos, covg]])
                     f.write(line + '\n')
+
+    def probe_depth_in_region(self, i, j, start, end):
+        """Summarize the number of distinct probes covering a region.
+
+        This counts, for each base in [start, end) of genome j in grouping
+        i (provided strand only), the number of distinct probes whose
+        cover (including the cover extension) contains the base.
+
+        Args:
+            i: index of target genome grouping
+            j: index of genome in grouping i
+            start: start of region (inclusive)
+            end: end of region (exclusive)
+
+        Returns:
+            dict {depth: number of bases in the region at that depth}
+        """
+        events = defaultdict(int)
+        for probe_intervals in self.target_covers_by_probe.get(i, {}).get(
+                j, []):
+            for a, b in probe_intervals:
+                a, b = max(a, start), min(b, end)
+                if b > a:
+                    events[a] += 1
+                    events[b] -= 1
+        events[start] += 0
+        events[end] += 0
+        bp_at_depth = Counter()
+        depth = 0
+        prev = None
+        for pos in sorted(events.keys()):
+            if prev is not None and pos > prev:
+                bp_at_depth[depth] += pos - prev
+            depth += events[pos]
+            prev = pos
+        return dict(bp_at_depth)
+
+    def write_multiplicity_report(self, fn, regions):
+        """Write the probe depth achieved in multi-cover regions.
+
+        Args:
+            fn: path to file to write to
+            regions: list of dicts with keys group, genome, seq_name, start,
+                end, k, label (as returned by multiplicity.resolve())
+        """
+        with open(fn, 'w') as f:
+            header = ["dataset", "genome", "seq_name", "start", "end",
+                      "label", "requested_k", "region_bp", "min_depth",
+                      "median_depth", "mean_depth", "frac_bp_at_k"]
+            f.write('\t'.join(header) + '\n')
+            for r in regions:
+                bp_at_depth = self.probe_depth_in_region(
+                    r['group'], r['genome'], r['start'], r['end'])
+                total = sum(bp_at_depth.values())
+                depths = sorted(bp_at_depth.keys())
+                if total == 0:
+                    continue
+                cum, median = 0, None
+                for d in depths:
+                    cum += bp_at_depth[d]
+                    if cum * 2 >= total:
+                        median = d
+                        break
+                mean = sum(d * n for d, n in bp_at_depth.items()) / total
+                at_k = sum(n for d, n in bp_at_depth.items() if d >= r['k'])
+                row = [self.target_genomes_names[r['group']], r['genome'],
+                       r['seq_name'], r['start'], r['end'], r['label'],
+                       r['k'], total, depths[0], median,
+                       '%.2f' % mean, '%.4f' % (at_k / total)]
+                f.write('\t'.join([str(x) for x in row]) + '\n')
 
     def write_probe_map_counts(self, fn):
         """Write number of sequences mapped by each probe to a file.

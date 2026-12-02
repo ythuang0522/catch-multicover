@@ -144,12 +144,94 @@ def approx(sets, costs=None, p=1.0):
     return set_ids_in_cover
 
 
+def _intervals_with_min_depth(intervals, max_depth):
+    """Find the regions covered by at least k of the given intervals.
+
+    Each input interval is counted once, so an interval stands for one
+    candidate set (probe). Overlapping intervals from the same set must be
+    merged before calling this function, as an IntervalSet already does.
+
+    Args:
+        intervals: iterable of (start, end) intervals; start is inclusive
+            and end is exclusive
+        max_depth: largest depth k (int >= 2) to report
+
+    Returns:
+        dict {k: list of (start, end)} for k in 2..max_depth, where the
+        intervals for k are the positions covered by >= k input intervals
+    """
+    events = defaultdict(int)
+    for start, end in intervals:
+        if end > start:
+            events[start] += 1
+            events[end] -= 1
+    out = {k: [] for k in range(2, max_depth + 1)}
+    depth = 0
+    prev_pos = None
+    for pos in sorted(events.keys()):
+        if prev_pos is not None and depth >= 2 and pos > prev_pos:
+            for k in range(2, min(depth, max_depth) + 1):
+                out[k].append((prev_pos, pos))
+        depth += events[pos]
+        prev_pos = pos
+    return out
+
+
+def _demand_layers(spec, max_depth):
+    """Convert a multiplicity specification into demand layers.
+
+    Args:
+        spec: list of (start, end, k) tuples, meaning each position in
+            [start, end) must be covered by at least k distinct sets;
+            where tuples overlap, the largest k applies
+        max_depth: largest k in spec
+
+    Returns:
+        dict {k: list of (start, end)} for k in 2..max_depth, where the
+        intervals for k are the positions whose demand is >= k
+    """
+    layers = {k: [] for k in range(2, max_depth + 1)}
+    for start, end, k in spec:
+        for j in range(2, k + 1):
+            layers[j].append((start, end))
+    return layers
+
+
+def _check_multiplicity(multiplicity):
+    """Validate a multiplicity input to approx_multiuniverse().
+
+    Returns:
+        dict {universe_id: (spec, max_k)} only for universes whose largest
+        demand is > 1
+    """
+    checked = {}
+    for universe_id, spec in multiplicity.items():
+        max_k = 1
+        for t in spec:
+            if len(t) != 3:
+                raise ValueError(("Each multiplicity entry must be a tuple "
+                                  "(start, end, k)"))
+            start, end, k = t
+            if not isinstance(k, int) or k < 1:
+                raise ValueError(("The multiplicity (k) of each region must "
+                                  "be an int >= 1"))
+            if start < 0 or end < start:
+                raise ValueError("Invalid multiplicity region (%d, %d)" %
+                                 (start, end))
+            if end > start:
+                max_k = max(max_k, k)
+        if max_k > 1:
+            checked[universe_id] = (spec, max_k)
+    return checked
+
+
 def approx_multiuniverse(sets,
                          costs=None,
                          universe_p=None,
                          ranks=None,
                          use_arrays=False,
                          use_intervalsets=False,
+                         multiplicity=None,
                          logger_prefix=""):
     """Approximates the solution to a "multiuniverse" set problem.
 
@@ -219,6 +301,19 @@ def approx_multiuniverse(sets,
             has just one interval (i.e., the one specified by the tuple),
             which is useful for saving space, and the interval is converted
             into an instance of IntervalSet as needed.
+        multiplicity: if set, solve a set multicover problem rather than
+            a set cover problem. dict mapping universe identifiers to a
+            list of tuples (start, end, k); each element in [start, end)
+            of that universe must be covered by at least k distinct
+            chosen sets (where regions overlap, the largest k applies).
+            Elements not listed, and universes not in the dict, have a
+            demand of 1 (ordinary set cover). A demand is capped at the
+            number of input sets that contain the element, because no
+            solution can exceed it; a warning reports the capped amount.
+            The coverage fraction in universe_p then applies to the total
+            demand of a universe (the sum of the demands of its elements).
+            Requires use_intervalsets. Each set counts at most once toward
+            an element, however many of its intervals contain it.
         logger_prefix: prefix to use before log messages
 
     Returns:
@@ -282,9 +377,28 @@ def approx_multiuniverse(sets,
         the usual approach that would not use this heuristic -- i.e.,
         compute the ratios for all sets not yet in the set cover and find
         the set with the minimum ratio.
+      - Multicover (multiplicity is set): the remaining demand of each
+        universe is kept as nested layers R_1 >= R_2 >= ... >= R_K, where
+        R_k holds the elements that still need >= k more sets. R_1 is
+        stored where the plain algorithm stores the universe, so the gain
+        of a set is still |S intersect R_1| (the elements it covers that
+        still need coverage). Choosing S lowers the remaining demand of
+        each element in S by one:
+          R_k <- (R_k - S) union (R_{k+1} intersect S).
+        R_1 can only shrink, so gains never increase and the memoization
+        and last-minimum-ratio heuristic above remain valid. This is the
+        standard greedy algorithm for set multicover, which keeps the
+        H(D) approximation guarantee of greedy set cover (Rajagopalan and
+        Vazirani 1993). With no multiplicity, the behavior is unchanged.
     """
     if use_arrays and use_intervalsets:
         raise ValueError("Cannot use both arrays and IntervalSets")
+    if multiplicity is not None:
+        multiplicity = _check_multiplicity(multiplicity)
+        if len(multiplicity) == 0:
+            multiplicity = None
+    if multiplicity is not None and not use_intervalsets:
+        raise ValueError("multiplicity requires use_intervalsets")
 
     if costs is None:
         # Give each set a default cost of 1
@@ -318,6 +432,44 @@ def approx_multiuniverse(sets,
         universes = {}
         for universe_id, intervals in universes_unmerged.items():
             universes[universe_id] = interval.IntervalSet(intervals)
+
+        # For multicover, build the higher demand layers R_2..R_K of each
+        # universe: R_k = (positions with demand >= k) intersect (positions
+        # contained in >= k input sets). The second term caps each demand
+        # at what the input sets can achieve, so the greedy loop always
+        # terminates.
+        upper_layers = {}
+        if multiplicity is not None:
+            for universe_id, (spec, max_k) in multiplicity.items():
+                if universe_id not in universes:
+                    # No set covers anything in this universe
+                    continue
+                universe = universes[universe_id]
+                demand = _demand_layers(spec, max_k)
+                achievable = _intervals_with_min_depth(
+                    universes_unmerged[universe_id], max_k)
+                layers = []
+                num_requested, num_kept = 0, 0
+                for k in range(2, max_k + 1):
+                    demand_k = interval.IntervalSet(demand[k]).intersection(
+                        universe)
+                    layer_k = demand_k.intersection(
+                        interval.IntervalSet(achievable[k]))
+                    num_requested += len(demand_k)
+                    num_kept += len(layer_k)
+                    layers.append(layer_k)
+                # Drop empty layers at the top
+                while len(layers) > 0 and len(layers[-1]) == 0:
+                    layers.pop()
+                upper_layers[universe_id] = layers
+                if num_kept < num_requested:
+                    logger.warning((f"{logger_prefix}Universe %s: requested "
+                                    "multiplicity exceeds the number of "
+                                    "candidate sets for some elements; %d of "
+                                    "%d extra coverage units cannot be met "
+                                    "and are dropped"), universe_id,
+                                   num_requested - num_kept, num_requested)
+        del universes_unmerged
     else:
         # Store the elements of each universe in a set
         universes = defaultdict(set)
@@ -329,6 +481,12 @@ def approx_multiuniverse(sets,
                 else:
                     universes[universe_id].update(s)
         universes = dict(universes)
+        upper_layers = {}
+
+    def total_demand(universe_id):
+        # Remaining demand of a universe: the sum over all layers
+        return len(universes[universe_id]) + sum(
+            len(layer) for layer in upper_layers.get(universe_id, []))
 
     if universe_p is None:
         # Give each universe a coverage fraction of 1.0 (i.e., cover
@@ -363,14 +521,16 @@ def approx_multiuniverse(sets,
     num_left_to_cover = {}
     for universe_id, universe in universes.items():
         p = universe_p[universe_id]
+        # Without multiplicity, the total demand is len(universe)
+        universe_demand = total_demand(universe_id)
         num_that_can_be_uncovered[universe_id] = \
-            int(len(universe) - p * len(universe))
+            int(universe_demand - p * universe_demand)
         # Above, use int(..) to take the floor. Also, expand out
         # len(universe) rather than use int((1.0-p)*len(universe)) due to
         # precision errors in Python -- e.g., int((1.0-0.8)*5) yields 0 on
         # some machines.
         num_left_to_cover[universe_id] = \
-            len(universe) - num_that_can_be_uncovered[universe_id]
+            universe_demand - num_that_can_be_uncovered[universe_id]
 
     # Computing intersections between a particular set and a particular
     # universe is the bottleneck of this function. However, a lot of
@@ -539,7 +699,25 @@ def approx_multiuniverse(sets,
                 if isinstance(s, tuple):
                     # s is a single interval
                     s = interval.IntervalSet([s])
-                universe = universe.difference(s)
+                layers = upper_layers.get(universe_id)
+                if layers:
+                    # Multicover: lower the remaining demand of each element
+                    # in s by one, i.e.,
+                    #   R_k <- (R_k - s) union (R_{k+1} intersect s)
+                    all_layers = [universe] + layers
+                    new_layers = []
+                    for k in range(len(all_layers)):
+                        new_layer = all_layers[k].difference(s)
+                        if k + 1 < len(all_layers):
+                            new_layer = new_layer.union(
+                                all_layers[k + 1].intersection(s))
+                        new_layers.append(new_layer)
+                    while len(new_layers) > 1 and len(new_layers[-1]) == 0:
+                        new_layers.pop()
+                    universe = new_layers[0]
+                    upper_layers[universe_id] = new_layers[1:]
+                else:
+                    universe = universe.difference(s)
                 universes[universe_id] = universe
             elif use_arrays:
                 for v in s:
@@ -547,7 +725,8 @@ def approx_multiuniverse(sets,
             else:
                 universe.difference_update(s)
             num_left_to_cover[universe_id] = max(
-                0, len(universe) - num_that_can_be_uncovered[universe_id])
+                0, total_demand(universe_id) -
+                num_that_can_be_uncovered[universe_id])
             # Discard memoized values
             if len(universe) != prev_universe_size:
                 if use_intervalsets:

@@ -22,6 +22,7 @@ It allows avoiding sequence from the design (e.g., background in microbial enric
   * [Alternative installation approach: conda](#alternative-installation-approach-conda)
 * [Using CATCH](#using-catch)
   * [Cautious defaults and one setting of hybridization criteria](#option-1-cautious-defaults-and-one-setting-of-hybridization-criteria)
+    * [Multi-cover: more probes over important targets](#multi-cover-more-probes-over-important-targets)
   * [Pragmatic defaults for large, diverse input and one setting of hybridization criteria](#option-2-pragmatic-defaults-for-large-diverse-input-and-one-setting-of-hybridization-criteria)
   * [Variable hybridization criteria across many taxa](#option-3-variable-hybridization-criteria-across-many-taxa)
 * [Examples](#examples)
@@ -219,6 +220,29 @@ Nevertheless, we recommend trying these arguments for large and diverse input (e
 See the output of `design.py --help` for additional details on arguments.
 
 [`design.py`](./bin/design.py) accepts many other arguments that can be useful for particular design applications, to improve resource requirements, or for debugging; `design.py --help` describes all of them.
+
+#### Multi-cover: more probes over important targets
+
+By default, CATCH solves a set cover problem: each base of the target sequences needs one probe.
+Two arguments turn this into a set multicover problem, in which each base of chosen targets (for example, resistance genes or mutation sites) needs at least k distinct probes:
+
+* `--dataset-multiplicity K [K ...]`: one integer per input dataset, in the order the datasets are given.
+Every base of every sequence in a dataset with value k needs at least k distinct probes.
+For example, `design.py genomes.fasta resistance_genes.fasta --dataset-multiplicity 1 4 ...` gives 1x coverage of the genomes and 4x coverage of the resistance genes.
+* `--multiplicity-bed MULTIPLICITY_BED`: a tab-separated, BED-like file with the columns sequence name (first word of the FASTA header, or the full header), start (0-based), end (exclusive), k, and an optional label.
+Use `.` for start and end to apply k to a whole sequence.
+For example, the line `NC_000962.3<TAB>761080<TAB>761161<TAB>4<TAB>rpoB_RRDR` asks for 4 probes over every base of that region.
+
+Where requirements overlap, the largest k applies; other bases need one probe.
+A base counts as covered by a probe when it lies in the probe's hybridization range extended by COVER_EXTENSION nt on each side, so a large `-e` makes a high k easier to reach.
+The greedy algorithm picks, at each step, the probe that covers the most bases that still need coverage; this is the standard greedy algorithm for set multicover.
+A k larger than the number of candidate probes that cover a base cannot be met; CATCH caps k there and logs how much demand it dropped.
+Candidate probes are spaced PROBE_STRIDE nt apart, so a base can be covered by at most about PROBE_LENGTH / PROBE_STRIDE candidates (plus extension); lower `-ps` for high k (e.g., `-pl 120 -ps 15` gives up to 8).
+Bases near the ends of a short input sequence have fewer candidates; add flanking sequence to such targets if their ends need high k.
+With `-c` below 1, the fraction applies to the total demand (the sum of k over all bases).
+These arguments cannot be combined with `--skip-set-cover` or `--cluster-from-fragments`.
+
+* `--write-multiplicity-report FILE`: write a TSV that gives, for each multi-cover region, the number of distinct final probes covering its bases (minimum, median, mean) and the fraction of its bases covered by at least k probes.
 
 ### Option #2: Pragmatic defaults for large, diverse input and one setting of hybridization criteria
 

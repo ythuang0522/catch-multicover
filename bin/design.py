@@ -26,6 +26,7 @@ from catch.filter import reverse_complement_filter
 from catch.filter import set_cover_filter
 from catch.utils import cluster
 from catch.utils import ncbi_neighbors
+from catch.utils import multiplicity as multiplicity_io
 from catch.utils import seq_io, version, log
 
 __author__ = 'Hayden Metsky <hayden@mit.edu>'
@@ -63,6 +64,9 @@ def main(args):
     # Read the genomes from FASTA sequences
     genomes_grouped = []
     genomes_grouped_names = []
+    # FASTA headers of the genomes (parallel to genomes_grouped); used to
+    #   resolve multi-cover regions
+    headers_grouped = []
     for ds in args.dataset:
         if ds.startswith('collection:'):
             # Process a collection of datasets
@@ -83,12 +87,18 @@ def main(args):
                 segment = None
             ds_fasta_tf = ncbi_neighbors.construct_fasta_for_taxid(taxid,
                     segment=segment, write_to=taxid_fn)
-            genomes_grouped += [seq_io.read_genomes_from_fasta(ds_fasta_tf.name)]
+            ds_genomes, ds_headers = seq_io.read_genomes_from_fasta(
+                    ds_fasta_tf.name, return_headers=True)
+            genomes_grouped += [ds_genomes]
+            headers_grouped += [ds_headers]
             genomes_grouped_names += ['taxid:' + str(taxid)]
             ds_fasta_tf.close()
         elif os.path.isfile(ds):
             # Process a custom fasta file with sequences
-            genomes_grouped += [seq_io.read_genomes_from_fasta(ds)]
+            ds_genomes, ds_headers = seq_io.read_genomes_from_fasta(
+                    ds, return_headers=True)
+            genomes_grouped += [ds_genomes]
+            headers_grouped += [ds_headers]
             genomes_grouped_names += [os.path.basename(ds)]
         else:
             # Process an individual dataset
@@ -106,10 +116,49 @@ def main(args):
     elif args.limit_target_genomes:
         genomes_grouped = [genomes[:args.limit_target_genomes]
                            for genomes in genomes_grouped]
+        headers_grouped = [headers[:args.limit_target_genomes]
+                           for headers in headers_grouped]
     elif args.limit_target_genomes_randomly_with_replacement:
         k = args.limit_target_genomes_randomly_with_replacement
-        genomes_grouped = [random.choices(genomes, k=k)
-                           for genomes in genomes_grouped]
+        # Sample indices so that headers follow their genomes (this draws
+        #   the same random numbers as sampling the genomes directly)
+        sampled_idx = [random.choices(range(len(genomes)), k=k)
+                       for genomes in genomes_grouped]
+        genomes_grouped = [[genomes[x] for x in idx]
+                           for genomes, idx in zip(genomes_grouped,
+                                                   sampled_idx)]
+        headers_grouped = [[headers[x] for x in idx]
+                           for headers, idx in zip(headers_grouped,
+                                                   sampled_idx)]
+
+    # Resolve multi-cover (multiplicity) requirements, if any
+    genome_multiplicity, multiplicity_report_regions = None, []
+    if args.dataset_multiplicity or args.multiplicity_bed:
+        if args.skip_set_cover:
+            raise Exception(("--dataset-multiplicity and --multiplicity-bed "
+                             "act in the set cover filter and cannot be used "
+                             "with --skip-set-cover"))
+        if args.cluster_and_design_separately and args.cluster_from_fragments:
+            raise Exception(("--dataset-multiplicity and --multiplicity-bed "
+                             "cannot be used with --cluster-from-fragments, "
+                             "because fragments do not keep the coordinates "
+                             "of the input sequences"))
+        mult_regions = None
+        if args.multiplicity_bed:
+            mult_regions = multiplicity_io.read_multiplicity_bed(
+                    args.multiplicity_bed)
+        genome_multiplicity, multiplicity_report_regions = \
+            multiplicity_io.resolve(genomes_grouped, headers_grouped,
+                    dataset_multiplicity=args.dataset_multiplicity,
+                    regions=mult_regions)
+        logger.info(("Multi-cover: %d target genome(s) have regions that "
+                     "require more than one probe"), len(genome_multiplicity))
+        if len(genome_multiplicity) == 0:
+            genome_multiplicity = None
+    if args.write_multiplicity_report and not multiplicity_report_regions:
+        logger.warning(("--write-multiplicity-report is set but no "
+                        "multiplicity regions are given; the report will be "
+                        "empty"))
 
     # Suggest design_large.py if not initialized by that program and its
     #   settings may be appropriate (i.e., (multiple datasets and --identify
@@ -336,7 +385,8 @@ def main(args):
         coverage=args.coverage,
         cover_extension=args.cover_extension,
         kmer_probe_map_k=kmer_probe_map_k_scf,
-        kmer_probe_map_use_native_dict=args.use_native_dict_when_finding_tolerant_coverage)
+        kmer_probe_map_use_native_dict=args.use_native_dict_when_finding_tolerant_coverage,
+        multiplicity=genome_multiplicity)
     filters += [scf]
 
     # [Optional]
@@ -416,7 +466,8 @@ def main(args):
 
     if (args.print_analysis or args.write_analysis_to_tsv or
             args.write_sliding_window_coverage or
-            args.write_probe_map_counts_to_tsv):
+            args.write_probe_map_counts_to_tsv or
+            args.write_multiplicity_report):
         analyzer = coverage_analysis.Analyzer(
             pb.final_probes,
             args.mismatches,
@@ -438,6 +489,10 @@ def main(args):
         if args.write_probe_map_counts_to_tsv:
             analyzer.write_probe_map_counts(
                     args.write_probe_map_counts_to_tsv)
+        if args.write_multiplicity_report:
+            analyzer.write_multiplicity_report(
+                    args.write_multiplicity_report,
+                    multiplicity_report_regions)
         if args.print_analysis:
             analyzer.print_analysis()
     else:
@@ -578,6 +633,43 @@ def init_and_parse_args(args_type : _ARGS_TYPES):
               "probes; if this is an int > 1, it gives the number of "
               "bp of each target genome that must be covered by the "
               "selected probes"))
+
+    # Multi-cover: require more than one probe over some targets
+    def check_multiplicity(val):
+        ival = int(val)
+        if ival < 1 or str(ival) != str(val).strip():
+            raise argparse.ArgumentTypeError(("%s is an invalid multiplicity; "
+                                              "it must be an int >= 1") % val)
+        return ival
+    parser.add_argument('--dataset-multiplicity',
+        nargs='+',
+        type=check_multiplicity,
+        help=("(Optional) Multi-cover per dataset: one int >= 1 per input "
+              "dataset, in the order the datasets are given. Every base of "
+              "every sequence in a dataset with value k must be covered by "
+              "at least k distinct probes (e.g., 1 for genomes and 4 for a "
+              "FASTA of resistance genes). The set cover filter then solves "
+              "a set multicover problem. A base counts as covered by a probe "
+              "when it lies in the probe's hybridization range extended by "
+              "COVER_EXTENSION. If k exceeds the number of candidate probes "
+              "that cover a base, k is capped there and a warning is "
+              "logged; lower PROBE_STRIDE to create more candidates."))
+    parser.add_argument('--multiplicity-bed',
+        help=("(Optional) Multi-cover per region: path to a tab-separated, "
+              "BED-like file with columns: sequence name (first word of the "
+              "FASTA header, or the full header), start (0-based), end "
+              "(exclusive), multiplicity k, and an optional label. Use '.' "
+              "for start and end to apply k to a whole sequence. Each base "
+              "in a region must be covered by at least k distinct probes. "
+              "Where requirements overlap (including "
+              "--dataset-multiplicity), the largest k applies. Positions "
+              "refer to the sequence after gap characters ('-') are removed."))
+    parser.add_argument('--write-multiplicity-report',
+        help=("(Optional) Path to which to write a TSV that gives, for each "
+              "multi-cover region, the number of distinct final probes "
+              "covering its bases (minimum, median, mean) and the fraction "
+              "of its bases covered by at least the requested number of "
+              "probes"))
 
     # Amount of cover extension to assume
     default_cover_extension = {'basic': 0, 'large': 50}

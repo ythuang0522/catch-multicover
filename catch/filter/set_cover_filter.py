@@ -40,6 +40,14 @@ The preprocessing determines whether a (portion of a) probe covers a
 sequence, and if so the portion of the sequence covered, by
 considering the longest common substring with some number of
 mismatches between a sequence and a probe.
+
+Multi-cover: optionally, regions of target genomes can require coverage by
+k >= 2 distinct probes (for example, resistance genes or mutation sites).
+The filter then solves a set multicover problem (see
+set_cover.approx_multiuniverse, argument 'multiplicity'): each base in such
+a region must be covered by at least k selected probes, where a probe
+covers a base if the base lies in the probe's hybridization range extended
+by 'cover_extension' on each side.
 """
 
 from collections import defaultdict
@@ -79,7 +87,8 @@ def set_max_num_processes_for_set_cover_instances(max_num_processes=8):
 set_max_num_processes_for_set_cover_instances()
 
 
-def _pickle_set_cover_input(sets, costs, universe_p, ranks):
+def _pickle_set_cover_input(sets, costs, universe_p, ranks,
+        multiplicity=None):
     """Save input to a set cover instance to a temporary file.
 
     Args:
@@ -95,6 +104,8 @@ def _pickle_set_cover_input(sets, costs, universe_p, ranks):
         ranks: ranks input to set_cover.approx_multiuniverse for a full
             instance of set cover (i.e., contains ranks for probes that
             come from all target genomes across all groupings)
+        multiplicity: multiplicity input to set_cover.approx_multiuniverse
+            (None for ordinary set cover)
 
     Returns:
         path to named temporary file
@@ -102,7 +113,8 @@ def _pickle_set_cover_input(sets, costs, universe_p, ranks):
     d = {'sets': sets,
             'costs': costs,
             'universe_p': universe_p,
-            'ranks': ranks}
+            'ranks': ranks,
+            'multiplicity': multiplicity}
     tf_name = None
     with tempfile.NamedTemporaryFile(delete=False) as tf:
         pickle.dump(d, tf)
@@ -111,7 +123,8 @@ def _pickle_set_cover_input(sets, costs, universe_p, ranks):
     return tf_name
 
 
-def _compute_set_cover(sets, costs, universe_p, ranks, logger_prefix=""):
+def _compute_set_cover(sets, costs, universe_p, ranks, multiplicity=None,
+        logger_prefix=""):
     """Compute set cover approximation(s) for one or more instances.
 
     Args:
@@ -127,6 +140,8 @@ def _compute_set_cover(sets, costs, universe_p, ranks, logger_prefix=""):
         ranks: ranks input to set_cover.approx_multiuniverse for a full
             instance of set cover (i.e., contains ranks for probes that
             come from all target genomes across all groupings)
+        multiplicity: multiplicity input to set_cover.approx_multiuniverse
+            (None for ordinary set cover)
         logger_prefix: prefix to use before log messages
 
     Returns:
@@ -139,6 +154,7 @@ def _compute_set_cover(sets, costs, universe_p, ranks, logger_prefix=""):
         universe_p=universe_p,
         ranks=ranks,
         use_intervalsets=True,
+        multiplicity=multiplicity,
         logger_prefix=logger_prefix)
     return set_ids_in_cover
 
@@ -171,6 +187,7 @@ def _compute_set_cover_from_saved_input(tf_name, group_i):
     # Solve instance
     set_ids_in_cover = _compute_set_cover(
             d['sets'], d['costs'], d['universe_p'], d['ranks'],
+            multiplicity=d.get('multiplicity'),
             logger_prefix=logger_prefix)
 
     # Warn when less-than-ideal probes are chosen (i.e., probes
@@ -210,7 +227,8 @@ class SetCoverFilter(BaseFilter):
                  coverage=1.0,
                  cover_extension=0,
                  kmer_probe_map_k=20,
-                 kmer_probe_map_use_native_dict=False):
+                 kmer_probe_map_use_native_dict=False,
+                 multiplicity=None):
         """
         Args:
             mismatches/lcf_thres: consider a probe to hybridize to a sequence
@@ -284,6 +302,20 @@ class SetCoverFilter(BaseFilter):
                 types that are more suited for sharing across processes;
                 depending on the input this can result in considerably
                 more memory use but may give an improvement in runtime
+            multiplicity: if set, dict mapping a target genome (instance of
+                genome.Genome) to a list of tuples (start, end, k). Each
+                base in [start, end) of that genome must be covered by at
+                least k distinct selected probes (set multicover). start
+                and end are 0-based, end-exclusive positions in the genome
+                with its sequences concatenated in order (for a genome
+                with one sequence, positions in that sequence). Bases and
+                genomes not listed need one probe, as usual. Genomes are
+                matched by sequence content, so the mapping holds when
+                genomes are subsampled or clustered without fragmenting.
+                A demand larger than the number of candidate probes that
+                cover a base is capped at that number, with a warning;
+                lower the probe stride to create more candidates. The
+                coverage argument then applies to the total demand.
         """
         if custom_cover_range_fn is not None:
             # Use a custom function to determine whether a probe hybridizes
@@ -347,6 +379,7 @@ class SetCoverFilter(BaseFilter):
         self.cover_extension = cover_extension
         self.kmer_probe_map_k = kmer_probe_map_k
         self.kmer_probe_map_use_native_dict = kmer_probe_map_use_native_dict
+        self.multiplicity = multiplicity
 
         # Mark that probes can must be grouped by their
         #   target genome groupings
@@ -791,6 +824,40 @@ class SetCoverFilter(BaseFilter):
                 universe_p[(j)] = float(desired_coverage) / gnm.size()
         return universe_p
 
+    def _make_universe_multiplicity(self, target_genomes):
+        """Return the required multiplicity of each universe for set cover.
+
+        The output is intended for input to set_cover.approx_multiuniverse
+        as the 'multiplicity' input.
+
+        Args:
+            target_genomes: list of target genomes
+
+        Returns:
+            None if no target genome has a multiplicity greater than 1;
+            otherwise, dict mapping each universe_id (representing a target
+            genome) that has a specification to a list of (start, end, k)
+            tuples, with end clipped to the genome size
+        """
+        if not self.multiplicity:
+            return None
+        universe_multiplicity = {}
+        for j, gnm in enumerate(target_genomes):
+            spec = self.multiplicity.get(gnm)
+            if not spec:
+                continue
+            size = gnm.size()
+            clipped = []
+            for start, end, k in spec:
+                start, end = max(0, start), min(size, end)
+                if end > start and k > 1:
+                    clipped += [(start, end, k)]
+            if clipped:
+                universe_multiplicity[(j)] = clipped
+        if len(universe_multiplicity) == 0:
+            return None
+        return universe_multiplicity
+
     def _construct_and_pickle_set_cover_input(self, possible_probes_grouped,
             target_genomes_grouped):
         """Construct inputs to set cover instances (one per grouping).
@@ -831,15 +898,24 @@ class SetCoverFilter(BaseFilter):
             logger.info("Building set cover universe_p input (group %d of %d)",
                     group_i+1, len(possible_probes_grouped))
             universe_p = self._make_universe_p(target_genomes)
+            multiplicity = self._make_universe_multiplicity(target_genomes)
+            if multiplicity is not None:
+                logger.info(("Group %d of %d: %d target genome(s) require "
+                             "multi-cover (up to %dx)"), group_i+1,
+                            len(possible_probes_grouped), len(multiplicity),
+                            max(k for spec in multiplicity.values()
+                                for _, _, k in spec))
 
             # Pickle the input
-            tf_name = _pickle_set_cover_input(sets, costs, universe_p, ranks)
+            tf_name = _pickle_set_cover_input(sets, costs, universe_p, ranks,
+                    multiplicity=multiplicity)
 
             # Since the input can be large, make sure it is garbage collected
             del sets
             del ranks
             del costs
             del universe_p
+            del multiplicity
             gc.collect()
 
             paths += [(tf_name, group_i)]
