@@ -145,6 +145,10 @@ class TestConstructNeighborsIntegration(unittest.TestCase):
         # Disable logging
         logging.disable(logging.INFO)
 
+    # Skip on GitHub Actions: this test downloads live NCBI data, so its result
+    # depends on the remote service rather than on this code
+    @unittest.skipIf(os.environ.get("GITHUB_ACTIONS") == "true",
+            "Skipping NCBI download test on GitHub Actions.")
     def test_construct_neighbors_for_zika(self):
         # Download Zika virus neighbors
         neighbors = nn.construct_neighbors(TAXIDS['ZIKV'])
@@ -227,6 +231,10 @@ class TestConstructFastaFromTaxIDIntegration(unittest.TestCase):
         # Disable logging
         logging.disable(logging.INFO)
 
+    # Skip on GitHub Actions: this test downloads live NCBI data, so its result
+    # depends on the remote service rather than on this code
+    @unittest.skipIf(os.environ.get("GITHUB_ACTIONS") == "true",
+            "Skipping NCBI download test on GitHub Actions.")
     def test_construct_fasta_for_taxid(self):
         # Download Zika virus sequences
         fasta_tf = nn.construct_fasta_for_taxid(TAXIDS['ZIKV'])
