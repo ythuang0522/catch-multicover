@@ -53,8 +53,9 @@ def _make_aligner():
     a.extend_gap_score = -2
     # Free end gaps: members of different lengths are not penalized for
     # their overhangs, which do not count as mismatches either
-    a.target_end_gap_score = 0
-    a.query_end_gap_score = 0
+    # (end_gap_score covers both sequences; the per-sequence names were
+    # renamed in Biopython 1.86)
+    a.end_gap_score = 0
     return a
 
 
